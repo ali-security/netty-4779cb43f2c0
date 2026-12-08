@@ -1653,6 +1653,202 @@ public class DnsNameResolverTest {
     }
 
     @Test
+    public void testRedirectCachesDelegationButNotParentZone() throws Exception {
+        final String hostname = "x.evil.co.uk";
+        final String nsName = "ns.evil.co.uk";
+        // We use fake addresses in the ADDITIONAL section and map them to the real servers below, as all servers
+        // listen on the same loopback address.
+        final String evilServerIp = "10.0.0.1";
+        final String authorityServerIp = "10.0.0.2";
+        final Set<String> names = new HashSet<String>(asList(hostname, "evil.co.uk", "sub.evil.co.uk"));
+
+        final TestDnsServer authorityServer = new TestDnsServer(names);
+        authorityServer.start();
+
+        // Authoritative for evil.co.uk, but tries to hand us NS records for the parent zone co.uk.
+        final TestDnsServer evilServer = new TestDnsServer(names) {
+            @Override
+            protected DnsMessage filterMessage(DnsMessage message) {
+                message.getAnswerRecords().clear();
+                message.getAuthorityRecords().clear();
+                message.getAdditionalRecords().clear();
+                if (message.getQuestionRecords().get(0).getDomainName().equals("sub.evil.co.uk")) {
+                    // A referral without glue whose name server is the name we have cached servers for.
+                    message.getAuthorityRecords().add(newNsRecord("sub.evil.co.uk", "evil.co.uk"));
+                    return message;
+                }
+                message.getAuthorityRecords().add(newNsRecord("co.uk", nsName));
+                message.getAdditionalRecords().add(newARecord(nsName, authorityServerIp));
+                return message;
+            }
+        };
+        evilServer.start();
+
+        // The server we are configured with, it delegates evil.co.uk to the evil server. For evil.co.uk itself it
+        // answers with a referral to uk., as a root server would.
+        final TestDnsServer configuredServer = new TestDnsServer(names) {
+            @Override
+            protected DnsMessage filterMessage(DnsMessage message) {
+                boolean apex = message.getQuestionRecords().get(0).getDomainName().equals("evil.co.uk");
+                message.getAnswerRecords().clear();
+                message.getAuthorityRecords().clear();
+                message.getAdditionalRecords().clear();
+                if (apex) {
+                    message.getAuthorityRecords().add(newNsRecord("uk", "ns.uk"));
+                    message.getAdditionalRecords().add(newARecord("ns.uk", authorityServerIp));
+                } else {
+                    message.getAuthorityRecords().add(newNsRecord("evil.co.uk", nsName));
+                    message.getAdditionalRecords().add(newARecord(nsName, evilServerIp));
+                }
+                return message;
+            }
+        };
+        configuredServer.start();
+
+        final Set<String> cachedZones = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+        final AuthoritativeDnsServerCache authoritativeDnsServerCache = new DefaultAuthoritativeDnsServerCache() {
+            @Override
+            public void cache(String hostname, InetSocketAddress address, long originalTtl, EventLoop loop) {
+                cachedZones.add(hostname);
+                super.cache(hostname, address, originalTtl, loop);
+            }
+        };
+
+        EventLoopGroup group = new NioEventLoopGroup(1);
+        final DnsNameResolver resolver = new DnsNameResolver(
+                group.next(), new ReflectiveChannelFactory<DatagramChannel>(NioDatagramChannel.class),
+                NoopDnsCache.INSTANCE, authoritativeDnsServerCache, NoopDnsQueryLifecycleObserverFactory.INSTANCE,
+                3000, ResolvedAddressTypes.IPV4_ONLY, true, 10, true, 4096,
+                false, HostsFileEntriesResolver.DEFAULT,
+                new SingletonDnsServerAddressStreamProvider(configuredServer.localAddress()),
+                DnsNameResolver.DEFAULT_SEARCH_DOMAINS, 0, true) {
+            @Override
+            InetSocketAddress newRedirectServerAddress(InetAddress server) {
+                String ip = server.getHostAddress();
+                if (ip.equals(evilServerIp)) {
+                    return evilServer.localAddress();
+                }
+                if (ip.equals(authorityServerIp)) {
+                    return authorityServer.localAddress();
+                }
+                return super.newRedirectServerAddress(server);
+            }
+        };
+
+        try {
+            // We follow the referral of the configured server to the evil server and the redirect of the evil server
+            // to the authority server, which answers.
+            assertFalse(resolver.resolveAll(hostname).syncUninterruptibly().getNow().isEmpty());
+
+            // The delegation from the server we are configured with is not out of its bailiwick, even though the
+            // name that is looked up is below the delegated zone. It must be cached.
+            assertTrue(cachedZones.contains("evil.co.uk."), "cached: " + cachedZones);
+
+            // The evil server is only authoritative for evil.co.uk. and so must not be able to supply NS records
+            // for any of the parent zones.
+            assertFalse(cachedZones.contains("co.uk."), "cached: " + cachedZones);
+            assertFalse(cachedZones.contains("uk."), "cached: " + cachedZones);
+
+            // The referral to uk. is followed with the servers cached for evil.co.uk., which must still only be
+            // trusted for evil.co.uk.
+            resolver.resolveAll("evil.co.uk").await();
+            assertFalse(cachedZones.contains("co.uk."), "cached: " + cachedZones);
+
+            // The same must hold while resolving the name of a name server we got no glue for.
+            resolver.resolveAll("sub.evil.co.uk").await();
+            assertFalse(cachedZones.contains("co.uk."), "cached: " + cachedZones);
+        } finally {
+            resolver.close();
+            group.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+            configuredServer.stop();
+            evilServer.stop();
+            authorityServer.stop();
+        }
+    }
+
+    @Test
+    public void testRedirectDoesNotCacheGluelessNsForParentZone() throws Exception {
+        final String hostname = "x.evil.co.uk";
+        final String nsName = "ns.evil.co.uk";
+        final String evilServerIp = "10.0.0.1";
+        final Set<String> names = Collections.singleton(hostname);
+
+        // Authoritative for evil.co.uk, but tries to hand us a NS record without glue for the parent zone co.uk.
+        final TestDnsServer evilServer = new TestDnsServer(names) {
+            @Override
+            protected DnsMessage filterMessage(DnsMessage message) {
+                message.getAnswerRecords().clear();
+                message.getAuthorityRecords().clear();
+                message.getAdditionalRecords().clear();
+                message.getAuthorityRecords().add(newNsRecord("co.uk", "ns.attacker.example"));
+                return message;
+            }
+        };
+        evilServer.start();
+
+        // The server we are configured with, it delegates evil.co.uk to the evil server.
+        final TestDnsServer configuredServer = new TestDnsServer(names) {
+            @Override
+            protected DnsMessage filterMessage(DnsMessage message) {
+                boolean delegate = message.getQuestionRecords().get(0).getDomainName().endsWith("evil.co.uk");
+                message.getAnswerRecords().clear();
+                message.getAuthorityRecords().clear();
+                message.getAdditionalRecords().clear();
+                if (delegate) {
+                    message.getAuthorityRecords().add(newNsRecord("evil.co.uk", nsName));
+                    message.getAdditionalRecords().add(newARecord(nsName, evilServerIp));
+                }
+                return message;
+            }
+        };
+        configuredServer.start();
+
+        final Set<String> cachedZones = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+        final AuthoritativeDnsServerCache authoritativeDnsServerCache = new DefaultAuthoritativeDnsServerCache() {
+            @Override
+            public void cache(String hostname, InetSocketAddress address, long originalTtl, EventLoop loop) {
+                cachedZones.add(hostname);
+                super.cache(hostname, address, originalTtl, loop);
+            }
+        };
+
+        EventLoopGroup group = new NioEventLoopGroup(1);
+        final DnsNameResolver resolver = new DnsNameResolver(
+                group.next(), new ReflectiveChannelFactory<DatagramChannel>(NioDatagramChannel.class),
+                NoopDnsCache.INSTANCE, authoritativeDnsServerCache, NoopDnsQueryLifecycleObserverFactory.INSTANCE,
+                3000, ResolvedAddressTypes.IPV4_ONLY, true, 10, true, 4096,
+                false, HostsFileEntriesResolver.DEFAULT,
+                new SingletonDnsServerAddressStreamProvider(configuredServer.localAddress()),
+                DnsNameResolver.DEFAULT_SEARCH_DOMAINS, 0, true) {
+            @Override
+            InetSocketAddress newRedirectServerAddress(InetAddress server) {
+                if (server.getHostAddress().equals(evilServerIp)) {
+                    return evilServer.localAddress();
+                }
+                return super.newRedirectServerAddress(server);
+            }
+        };
+
+        try {
+            // The referral of the evil server can not be followed as the name server can not be resolved, we only
+            // care about what was cached on the way.
+            resolver.resolveAll(hostname).await();
+
+            assertTrue(cachedZones.contains("evil.co.uk."), "cached: " + cachedZones);
+
+            // The evil server is only authoritative for evil.co.uk. and so must not be able to supply NS records
+            // for the parent zone, even if these come without an ADDITIONAL record.
+            assertFalse(cachedZones.contains("co.uk."), "cached: " + cachedZones);
+            assertNull(authoritativeDnsServerCache.get("co.uk."));
+        } finally {
+            resolver.close();
+            group.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+            configuredServer.stop();
+            evilServer.stop();
+        }
+    }
+
+    @Test
     public void testMultipleAdditionalRecordsForSameNSRecord() throws Exception {
         testMultipleAdditionalRecordsForSameNSRecord(false);
     }
@@ -2251,12 +2447,16 @@ public class DnsNameResolverTest {
     private static class RedirectingTestDnsServer extends TestDnsServer {
 
         private final String dnsAddress;
-        private final String domain;
+        private final Set<String> domains;
+
+        RedirectingTestDnsServer(Set<String> domains, String dnsAddress) {
+            super(domains);
+            this.domains = domains;
+            this.dnsAddress = dnsAddress;
+        }
 
         RedirectingTestDnsServer(String domain, String dnsAddress) {
-            super(Collections.singleton(domain));
-            this.domain = domain;
-            this.dnsAddress = dnsAddress;
+            this(Collections.singleton(domain), dnsAddress);
         }
 
         @Override
@@ -2266,21 +2466,22 @@ public class DnsNameResolverTest {
             message.getAuthorityRecords().clear();
             message.getAdditionalRecords().clear();
 
-            String name = domain;
-            for (int i = 0 ;; i++) {
-                int idx = name.indexOf('.');
-                if (idx <= 0) {
-                    break;
+            for (String domain : domains) {
+                String name = domain;
+                for (int i = 0 ;; i++) {
+                    int idx = name.indexOf('.');
+                    if (idx <= 0) {
+                        break;
+                    }
+                    name = name.substring(idx + 1); // skip the '.' as well.
+                    String dnsName = "dns" + idx + '.' + domain;
+                    message.getAuthorityRecords().add(newNsRecord(name, dnsName));
+                    message.getAdditionalRecords().add(newARecord(dnsName, i == 0 ? dnsAddress : "1.2.3." + idx));
+
+                    // Add an unresolved NS record (with no additionals as well)
+                    message.getAuthorityRecords().add(newNsRecord(name, "unresolved." + dnsName));
                 }
-                name = name.substring(idx + 1); // skip the '.' as well.
-                String dnsName = "dns" + idx + '.' + domain;
-                message.getAuthorityRecords().add(newNsRecord(name, dnsName));
-                message.getAdditionalRecords().add(newARecord(dnsName, i == 0 ? dnsAddress : "1.2.3." + idx));
-
-                // Add an unresolved NS record (with no additionals as well)
-                message.getAuthorityRecords().add(newNsRecord(name, "unresolved." + dnsName));
             }
-
             return message;
         }
     }
