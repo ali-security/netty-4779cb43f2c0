@@ -19,13 +19,13 @@ package io.netty.resolver.dns;
 import io.netty.util.NetUtil;
 import io.netty.util.collection.IntObjectHashMap;
 import io.netty.util.collection.IntObjectMap;
-import io.netty.util.internal.PlatformDependent;
 
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -37,11 +37,12 @@ final class DnsQueryContextManager {
      */
     final Map<InetSocketAddress, IntObjectMap<DnsQueryContext>> map =
             new HashMap<InetSocketAddress, IntObjectMap<DnsQueryContext>>();
+    private final SecureRandom random = new SecureRandom();
 
     int add(DnsQueryContext qCtx) {
         final IntObjectMap<DnsQueryContext> contexts = getOrCreateContextMap(qCtx.nameServerAddr());
 
-        int id = PlatformDependent.threadLocalRandom().nextInt(65536 - 1) + 1;
+        int id = random.nextInt(65536 - 1) + 1;
         final int maxTries = 65535 << 1;
         int tries = 0;
 
